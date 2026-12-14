@@ -85,8 +85,8 @@ const STATUS = {
 
 const MONTH_STEPS = [
   { key: 'prep', label: 'Preparación' },
-  { key: 'reservas', label: 'Reservas abiertas' },
-  { key: 'cerrado', label: 'Reservas cerradas' },
+  { key: 'reservas', label: 'Reservas por turnos' },
+  { key: 'cerrado', label: 'Agenda armada' },
   { key: 'curso', label: 'En curso' },
   { key: 'liquidado', label: 'Liquidado' },
 ];
@@ -135,6 +135,7 @@ const EMPTY_DATA = () => ({
   pagos: {},       // 'YYYY-MM_sid' -> {paidAt, staffId, month}
   perfiles: {},    // sid -> {telefono, direccion, cuil, banco, titular, cbu, alias, emergencia}
   pases: {},       // 'YYYY-MM_semana_sid' -> {month, week, at}  (pasó su turno de esa semana sin completar el mínimo)
+  cambios: [],     // {id, tipo:'libero'|'tomo'|'cambio', date, b, nd, nb, sid, at}  (lo que cambió el equipo en la agenda)
 });
 
 let D = EMPTY_DATA();
@@ -241,7 +242,8 @@ function canBook(sid, d, b) {
   const s = person(sid);
   const ym = ymOf(d);
   if (!s) return { ok: false, why: 'Perfil no encontrado' };
-  if (monthDoc(ym).status !== 'reservas') return { ok: false, why: 'Las reservas de este mes no están abiertas' };
+  const mst = monthDoc(ym).status;
+  if (mst !== 'reservas' && mst !== 'cerrado') return { ok: false, why: 'La agenda de este mes todavía no está armada' };
   if (blockInfo(d, b).closed) return { ok: false, why: 'Bloque cerrado' };
   if (hoursUntil(d, b) <= 0) return { ok: false, why: 'Ese bloque ya pasó' };
   if (mine(sid, d, otherBlock(b))) return { ok: false, why: 'Ya tenés el otro bloque de ese día: no se pueden tomar dos el mismo día' };
@@ -316,9 +318,66 @@ function liq(ym) {
   });
 }
 
-/** Mes que se está reservando (o el próximo, si no hay ninguno abierto). */
+/** Mes que se muestra primero en la agenda de la colaboradora: el actual si está armado o en reservas, si no el próximo. */
 function reservingMonth() {
   const cur = currentYM();
-  if (monthDoc(cur).status === 'reservas') return cur;
-  return addMonths(cur, 1);
+  const ok = (ym) => ['reservas', 'cerrado'].includes(monthDoc(ym).status);
+  if (ok(cur)) return cur;
+  if (ok(addMonths(cur, 1))) return addMonths(cur, 1);
+  return cur;
+}
+
+/* ---------- esquema semanal fijo ---------- */
+
+/** Orden de los días en el esquema: lunes a domingo (getDay: 1..6, 0). */
+const ESQ_DOWS = [1, 2, 3, 4, 5, 6, 0];
+const esquema = () => (D.house && D.house.esquema) || {};
+/** Qué dice el esquema para un día de la semana y bloque: '' libre, 'x' cerrado, o el id de la persona. */
+const esqSlot = (dow, b) => esquema()[`${dow}${b}`] || '';
+
+/** Bloques libres (sin titular, no cerrados) que todavía no empezaron, entre dos fechas. */
+function freeBlocks(desde, hasta) {
+  const out = [];
+  for (let d = desde; d <= hasta; d = addDays(d, 1)) {
+    const st = monthDoc(ymOf(d)).status;
+    if (st !== 'cerrado' && st !== 'reservas') continue;
+    BKEYS.forEach((b) => { if (!blockInfo(d, b).closed && !at(d, b).tit && hoursUntil(d, b) > 0) out.push({ d, b }); });
+  }
+  return out;
+}
+
+/**
+ * Qué haría "armar la agenda con el esquema" en un mes, desde una fecha (por defecto, hoy).
+ * No toca lo que ya está reservado: si alguien distinto ya tiene el bloque, queda como conflicto.
+ */
+function planEsquema(ym, desde = todayISO()) {
+  const r = { add: [], close: [], same: 0, closed: 0, conflicts: [] };
+  monthDays(ym).forEach((d) => {
+    if (d < desde) return;
+    const dow = fromISO(d).getDay();
+    BKEYS.forEach((b) => {
+      if (hoursUntil(d, b) <= 0) return;
+      const v = esqSlot(dow, b);
+      if (!v) return;
+      const info = blockInfo(d, b);
+      const a = at(d, b);
+      if (v === 'x') {
+        if (info.closed) return;
+        if (a.tit || a.sh) r.conflicts.push({ d, b, why: `el esquema lo cierra, pero lo tiene ${(person((a.tit || a.sh).sid) || {}).name || 'alguien'}` });
+        else r.close.push({ d, b });
+        return;
+      }
+      if (info.closed) { r.closed++; return; }
+      if (a.tit) {
+        if (a.tit.sid === v) r.same++;
+        else r.conflicts.push({ d, b, why: `ya lo tiene ${(person(a.tit.sid) || {}).name || 'otra persona'}` });
+        return;
+      }
+      const s = person(v);
+      if (!s || s.active === false || !s.canTit) { r.conflicts.push({ d, b, why: 'la persona del esquema está archivada o no puede ir de titular' }); return; }
+      if (mine(v, d, otherBlock(b))) { r.conflicts.push({ d, b, why: `${s.name} ya tiene el otro bloque de ese día` }); return; }
+      r.add.push({ d, b, sid: v });
+    });
+  });
+  return r;
 }

@@ -187,6 +187,9 @@ service cloud.firestore {
         && d.startAt is timestamp
         && d.startAt == inicioBloque(d.date, d.b)
         && ((m.status == 'reservas' && d.startAt > request.time)
+            // agenda armada: puede tomar un bloque libre que todavía no empezó
+            || (m.status == 'cerrado' && d.startAt > request.time && !('movedFrom' in d))
+            // o pasar uno suyo a otro libre, con 24 h de anticipación
             || (m.status == 'cerrado' && d.startAt > request.time + duration.value(24, 'h')
                 && get(ant).data.staffId == miSid() && get(ant).data.role == d.role
                 && get(ant).data.month == d.month && !existsAfter(ant)))
@@ -325,6 +328,19 @@ service cloud.firestore {
       }
 
       // pagos del mes: la administración los marca; cada colaboradora ve los suyos
+      // registro de lo que el equipo liberó, tomó o cambió en la agenda (lo lee la administración)
+      match /cambios/{cid} {
+        allow read: if esAdmin(hid);
+        allow create: if esAdmin(hid)
+          || (esMiembro(hid)
+              && request.resource.data.keys().hasOnly(['tipo', 'date', 'b', 'nd', 'nb', 'staffId', 'at'])
+              && request.resource.data.staffId == miSid()
+              && request.resource.data.tipo in ['libero', 'tomo', 'cambio']
+              && request.resource.data.date is string && request.resource.data.date.size() == 10
+              && request.resource.data.at == request.time);
+        allow update, delete: if esAdmin(hid);
+      }
+
       match /pagos/{pid} {
         allow read: if esAdmin(hid) || (esMiembro(hid) && resource.data.staffId == miSid());
         allow write: if esAdmin(hid);

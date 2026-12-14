@@ -2,7 +2,7 @@
    CasaFlow (app nueva) · app.js
    Pantallas, navegación y acciones.
      Administración: Hoy · Planificación · Equipo · Liquidación
-     Colaboradoras:  Reservar (agenda semanal) · Mis bloques
+     Colaboradoras:  Agenda (semana a semana) · Mis bloques · Mi liquidación · Mi perfil
    ========================================================= */
 
 'use strict';
@@ -15,7 +15,8 @@ const U = {
   planMonth: addMonths(currentYM(), 1),
   liqMonth: currentYM(),
   myLiqMonth: currentYM(),
-  cWeek: null,          // índice de semana en Reservar (null = elegir automáticamente)
+  cWeek: null,          // índice de semana en Agenda (null = elegir automáticamente)
+  cMonth: null,         // mes que mira la colaboradora en Agenda (null = el que corresponde)
   modal: null,          // {type, d, b} para refrescar el modal abierto
   anim: true,
 };
@@ -286,7 +287,39 @@ function hoyView() {
   return `<section class="page-head"><p class="hero-kicker">${esc(cap(fmtDateLong(t)))}</p>
       <h1 class="display-sm">Hoy</h1>
       <p class="muted">Tomá presente con un toque. Lo que marques alimenta la liquidación.</p></section>
-    ${cards}${pendCard}${extrasPending()}`;
+    ${cards}${libresCard()}${cambiosCard()}${pendCard}${extrasPending()}`;
+}
+
+const fmtWhen = (iso) => (iso ? new Intl.DateTimeFormat('es-AR', { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }).format(new Date(iso)) : '');
+const blkTxt = (d, b) => `${fmtDateLong(d).replace(',', '')} (${BLOCKS[b].label.toLowerCase()})`;
+
+/** Lo que el equipo liberó, tomó o cambió en la agenda (últimos 14 días). */
+function cambiosCard() {
+  const desde = new Date(Date.now() - 14 * 864e5).toISOString();
+  const list = (D.cambios || []).filter((c) => !c.at || c.at >= desde).slice(0, 12);
+  if (!list.length) return '';
+  const txt = (c) => {
+    const n = esc((person(c.sid) || {}).name || 'Alguien');
+    if (c.tipo === 'libero') return `<b>${n}</b> liberó el ${esc(blkTxt(c.date, c.b))}`;
+    if (c.tipo === 'tomo') return `<b>${n}</b> tomó el ${esc(blkTxt(c.date, c.b))}`;
+    return `<b>${n}</b> cambió el ${esc(blkTxt(c.date, c.b))} por el ${esc(blkTxt(c.nd, c.nb))}`;
+  };
+  return `<section class="card card-tight">
+    <h2 class="card-title">${icon('list')} Cambios del equipo</h2>
+    <ul class="chg-list">${list.map((c) => `<li><span>${txt(c)}</span><small class="muted">${esc(fmtWhen(c.at))}</small></li>`).join('')}</ul>
+  </section>`;
+}
+
+/** Bloques de las próximas 2 semanas que no tienen a nadie. */
+function libresCard() {
+  const t = todayISO();
+  const libres = freeBlocks(t, addDays(t, 13));
+  if (!libres.length) return '';
+  return `<section class="card card-warnish">
+    <h2 class="card-title">${icon('alert')} Sin cubrir en las próximas 2 semanas (${libres.length})</h2>
+    <div class="free-chips">${libres.map((x) => `<button class="chip chip-btn" data-act="block" data-d="${x.d}" data-b="${x.b}">${esc(dayLabel(x.d))} · ${BLOCKS[x.b].label}</button>`).join('')}</div>
+    <p class="hint">Tocá uno para asignarlo. Las chicas también los ven como “libre” en su agenda y los pueden tomar.</p>
+  </section>`;
 }
 
 /* ---- Planificación ---- */
@@ -355,6 +388,74 @@ function reservasPanel(ym) {
   </section>`;
 }
 
+const DOW_LONG = ['Domingo', 'Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado'];
+const hasEsquema = () => Object.values(esquema()).some((v) => v && v !== 'x');
+
+/** Agenda del mes armada con el esquema semanal fijo (sin turnos). */
+function agendaPanel(ym) {
+  const raw = monthDoc(ym).status || 'prep';
+  const st = monthStatus(ym);
+  const stepsList = MONTH_STEPS.filter((x) => x.key !== 'reservas');
+  const stepIdx = stepsList.findIndex((x) => x.key === st);
+  const steps = `<ol class="steps">${stepsList.map((x, i) =>
+    `<li class="${i < stepIdx ? 'done' : i === stepIdx ? 'now' : ''}"><span class="step-dot"></span><span>${x.label}</span></li>`).join('')}</ol>`;
+  const plan = hasEsquema() ? planEsquema(ym) : null;
+  const pend = plan ? plan.add.length + plan.close.length : 0;
+  const first = `${ym}-01`;
+  const libres = freeBlocks(todayISO() > first ? todayISO() : first, monthDays(ym).slice(-1)[0]);
+  let body;
+  if (raw === 'prep') {
+    body = `<p class="hint">Se arma con el <b>esquema semanal fijo</b> (más abajo): cada bloque va a quien figura ahí, todas las semanas.
+        Antes, <b>cerrá los feriados</b> u otros días que no se trabajan (tocá el bloque → Cerrar): esos se respetan.
+        Después, cada una ve sus bloques en el celular y puede liberar o cambiar uno hasta 24 h antes, o tomar uno libre.</p>
+      <div class="btn-row">${hasEsquema()
+        ? `<button class="btn btn-primary" data-act="esq-apply" data-ym="${ym}">${icon('sparkle')} Armar la agenda de ${monthName(ym)} con el esquema</button>`
+        : '<span class="warn-text">Primero completá el esquema semanal.</span>'}
+        <button class="link-btn" data-act="open-res">o abrir reservas por turnos (sistema anterior)</button></div>`;
+  } else {
+    body = `<p class="hint">La agenda está armada. Cada una ve sus bloques y puede <b>liberar o cambiar</b> uno hasta 24 h antes,
+        y <b>tomar</b> cualquier bloque libre (hasta su máximo semanal). Lo que cambien te queda anotado en <b>Hoy</b>.</p>
+      ${libres.length ? `<div class="free-chips"><span class="muted">Sin cubrir:</span>${libres.slice(0, 16).map((x) =>
+        `<button class="chip chip-btn" data-act="block" data-d="${x.d}" data-b="${x.b}">${esc(dayLabel(x.d))} · ${BLOCKS[x.b].label}</button>`).join('')}${libres.length > 16 ? ` <span class="muted">y ${libres.length - 16} más</span>` : ''}</div>` : '<p class="ok-text">✓ No hay bloques sin cubrir.</p>'}
+      ${pend ? `<div class="btn-row"><button class="btn btn-ghost" data-act="esq-apply" data-ym="${ym}">${icon('sparkle')} Completar con el esquema (${plural(pend, 'bloque', 'bloques')})</button></div>` : ''}`;
+  }
+  return `<section class="card"><h2 class="card-title">${icon('calendar')} Agenda de ${monthName(ym)}</h2>${steps}${body}</section>`;
+}
+
+/** La semana fija: quién va cada día y bloque. Se usa para armar la agenda de cada mes. */
+function esquemaCard(open) {
+  const opts = ranked().filter((s) => s.canTit);
+  const sel = (dow, b) => {
+    const v = esqSlot(dow, b);
+    const p = v && v !== 'x' ? person(v) : null;
+    const extra = v && v !== 'x' && !opts.some((s) => s.id === v) ? `<option value="${esc(v)}" selected>${esc(p ? p.name : '(ya no está)')}</option>` : '';
+    return `<select class="input esq-sel ${v === 'x' ? 'esq-x' : p ? 'esq-p' : ''}" ${p ? `style="--c:${esc(p.color)}"` : ''} data-chg="esq" data-k="${dow}${b}"
+        aria-label="${DOW_LONG[dow]}, ${BLOCKS[b].label}">
+      <option value="" ${!v ? 'selected' : ''}>— libre —</option>
+      <option value="x" ${v === 'x' ? 'selected' : ''}>Cerrado</option>
+      ${opts.map((s) => `<option value="${s.id}" ${v === s.id ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}${extra}
+    </select>`;
+  };
+  const tot = {};
+  ESQ_DOWS.forEach((dow) => BKEYS.forEach((b) => {
+    const v = esqSlot(dow, b);
+    if (v && v !== 'x') { tot[v] = tot[v] || { n: 0, h: 0 }; tot[v].n++; tot[v].h += BLOCKS[b].hours; }
+  }));
+  const totals = Object.entries(tot).map(([sid, t]) => {
+    const s = person(sid);
+    return s ? `<span class="esq-tot">${stk(s, { small: true })}${esc(s.name)}: <b>${plural(t.n, 'bloque', 'bloques')} · ${fmtNum(t.h)} h</b> por semana</span>` : '';
+  }).join('');
+  return `<details class="card esq-card" ${open ? 'open' : ''}><summary class="card-title">${icon('users')} Esquema semanal fijo</summary>
+    <p class="hint">Quién va cada día. Con esto se arma la agenda de cada mes; los cambios se guardan solos y valen para lo que armes después
+      (lo que ya está agendado no cambia: para eso usá “Completar con el esquema” o tocá el bloque).</p>
+    <div class="table-scroll"><table class="table table-sm esq-table">
+      <thead><tr><th>Día</th><th>Mañana · ${BLOCKS.M.range} h</th><th>Tarde · ${BLOCKS.T.range} h</th></tr></thead>
+      <tbody>${ESQ_DOWS.map((dow) => `<tr><th>${DOW_LONG[dow]}</th><td>${sel(dow, 'M')}</td><td>${sel(dow, 'T')}</td></tr>`).join('')}</tbody>
+    </table></div>
+    ${totals ? `<div class="esq-tots">${totals}</div>` : ''}
+  </details>`;
+}
+
 function planRow(d, b) {
   const info = blockInfo(d, b);
   const a = at(d, b);
@@ -377,10 +478,9 @@ function planRow(d, b) {
 function planView() {
   const ym = U.planMonth;
   const st = monthStatus(ym);
-  const top = ['prep', 'reservas', 'cerrado'].includes(st) ? reservasPanel(ym)
-    : banner('info', st === 'curso'
-      ? `${monthLabel(ym)} está <b>en curso</b>. Para tomar presente usá <b>Hoy</b>; acá ves el mes completo.`
-      : `${monthLabel(ym)} está <b>liquidado</b>.`);
+  const top = st === 'reservas' ? reservasPanel(ym)
+    : st === 'liquidado' ? banner('info', `${monthLabel(ym)} está <b>liquidado</b>.`)
+    : agendaPanel(ym);
   const legend = `<div class="legend">
     <span class="lg">${stk({ name: 'T', color: '#e08f3c' })} titular</span>
     <span class="lg">${stk({ name: 'S', color: '#4f93e0' }, { small: true })} shadow</span>
@@ -392,7 +492,8 @@ function planView() {
   return `<section class="page-head"><h1 class="display-sm">Planificación</h1>${monthNav(ym, 'pmonth')}</section>
     ${top}
     <section class="card card-tight">${calGrid(ym, (d) => BKEYS.map((b) => planRow(d, b)).join(''), 'pcal')}${legend}
-      <p class="hint">Tocá un bloque para asignar, habilitar un lugar de shadow, cerrarlo o tomar presente.</p></section>`;
+      <p class="hint">Tocá un bloque para asignar, habilitar un lugar de shadow, cerrarlo o tomar presente.</p></section>
+    ${st === 'liquidado' ? '' : esquemaCard(st === 'prep' || !hasEsquema())}`;
 }
 
 function blockModal(d, b) {
@@ -494,7 +595,8 @@ function equipoView() {
     <div class="tm-main">
       <div class="tm-head">${stk(s)}<div><b>${esc(s.name)}</b>
         <small>${fmtMoney(currentRate(s))}/h · ${s.email ? esc(s.email) : '<span class="warn-text">sin email: no puede entrar</span>'}</small>
-        ${perfilFaltan(perfilOf(s.id)).length ? '<small class="warn-text">Perfil incompleto</small>' : '<small class="ok-text">✓ Datos de cobro completos</small>'}</div></div>
+        ${perfilFaltan(perfilOf(s.id)).length ? '<small class="warn-text">Perfil incompleto</small>' : '<small class="ok-text">✓ Datos de cobro completos</small>'}
+        ${s.avisos === false ? '<small class="muted">✉ sin avisos por mail</small>' : ''}</div></div>
       <div class="tm-limits"><span class="tm-lbl">Reservas por semana</span>${stepper(s, 'min')}${stepper(s, 'max')}</div>
       <div class="tm-perms">${sw(s, 'canTit', 'Puede ir de titular')}${sw(s, 'canSh', 'Puede ir de shadow')}</div>
       <div class="tm-actions"><button class="btn btn-mini" data-act="staff-edit" data-sid="${s.id}">${icon('edit')} Editar</button>
@@ -505,10 +607,11 @@ function equipoView() {
   </div>`).join('');
   const arch = archived();
   return `<section class="page-head"><h1 class="display-sm">Equipo</h1>
-      <p class="muted">El orden es la <b>prioridad para elegir</b> bloques de titular: la nº 1 elige primero. El mínimo y el máximo son
-        <b>por semana</b> (lunes a domingo) y cuentan todas sus reservas, de titular y de shadow. Los lugares de shadow se eligen sin turno.</p>
+      <p class="muted">El mínimo y el máximo son <b>por semana</b> (lunes a domingo) y cuentan todos sus bloques, de titular y de shadow:
+        con el máximo, nadie puede tomar más bloques libres de los que corresponde. El orden solo se usa si abrís reservas por turnos.</p>
       <button class="btn btn-primary" data-act="staff-new">${icon('plus')} Agregar colaboradora</button></section>
     <div class="tm-list">${cards || '<p class="empty-note">Todavía no hay nadie en el equipo. ¡Agregá a la primera persona!</p>'}</div>
+    ${avisosCard()}
     ${adminsCard()}
     ${arch.length ? `<details class="rate-history" style="margin-top:14px"><summary>Archivadas (${arch.length})</summary>
       <ul class="skip-list">${arch.map((s) => `<li><span>${stk(s, { small: true })} ${esc(s.name)}</span>
@@ -569,6 +672,20 @@ function miPerfilView(s) {
 }
 
 /** Administradoras: quien creó la casa puede sumar a otras personas con acceso total. */
+/** Estado de los avisos por mail (los manda un script de Google con la cuenta de quien creó la casa). */
+function avisosCard() {
+  const a = D.house.avisos;
+  const when = (iso) => (iso ? fmtWhen(iso) : 'todavía no');
+  return `<section class="card admins-card">
+    <h2 class="card-title">✉ Avisos por mail</h2>
+    <p class="hint">Cada una recibe en su Gmail: <b>la noche anterior (19 h)</b> un recordatorio de su bloque de mañana, y
+      <b>los domingos (18 h)</b> su semana con el plan de todo el equipo. A la administración le llega un resumen con los cambios
+      y los bloques sin cubrir. Para que alguien no los reciba, editala y destildá “Recibe avisos por mail”.</p>
+    ${a ? `<p class="ok-text">✓ Activados · último diario: ${esc(when(a.diario))} · último semanal: ${esc(when(a.semanal))}</p>`
+      : '<p class="warn-text">Todavía no están activados: falta configurarlos una vez desde la cuenta de Google de quien creó la casa.</p>'}
+  </section>`;
+}
+
 function adminsCard() {
   const admins = Object.entries(D.house.admins || {}).sort((a, b) => a[0].localeCompare(b[0]));
   const owner = Store.isOwner;
@@ -612,6 +729,7 @@ function staffModal(sid) {
       </div>
       <label class="check"><input type="checkbox" name="canTit" checked> <span>Puede ir de titular</span></label>
       <label class="check"><input type="checkbox" name="canSh"> <span>Puede ir de shadow</span></label>`}
+      <label class="check"><input type="checkbox" name="avisos" ${!m || m.avisos !== false ? 'checked' : ''}> <span>Recibe avisos por mail (recordatorio diario y semanal)</span></label>
       <div class="modal-actions"><button type="button" class="btn btn-ghost" data-act="modal-close">Cancelar</button>
         <button type="submit" class="btn btn-primary">Guardar</button></div>
     </form>`);
@@ -676,7 +794,7 @@ function liqView() {
    COLABORADORA
    ========================================================= */
 
-const COLLAB_TABS = [['reservar', 'Reservar', 'calendar'], ['mis', 'Mis bloques', 'list'], ['liq', 'Mi liquidación', 'money'], ['perfil', 'Mi perfil', 'user']];
+const COLLAB_TABS = [['reservar', 'Agenda', 'calendar'], ['mis', 'Mis bloques', 'list'], ['liq', 'Mi liquidación', 'money'], ['perfil', 'Mi perfil', 'user']];
 
 function collabView() {
   const s = person(Store.mySid);
@@ -732,6 +850,15 @@ function turnBanner(s, ym) {
   return banner('go', `<b>Ronda 2 abierta.</b> Ya eligieron todas en todas las semanas: podés sumar ${que} hasta tu máximo de ${max} por semana, también en los días sueltos.${shNote}`);
 }
 
+/** Mes armado con el esquema: sin turnos, cada una cambia lo suyo. */
+function agendaBanner(s, ym) {
+  const { max } = limitsOf(s.id, ym);
+  if (!s.canTit && !s.canSh) return banner('info', 'Todavía no tenés habilitado tomar bloques. Hablá con la administración.');
+  return banner('go', `<b>Tu agenda de ${monthName(ym)} ya está armada.</b> Tus bloques dicen “tuyo”.
+    ¿Necesitás un cambio? Tocá tu bloque para <b>liberarlo o cambiarlo</b> (hasta 24 h antes). Si ves uno <b>libre</b>, lo podés tomar
+    (hasta ${max} por semana). Cualquier cambio, avisalo también por WhatsApp.`);
+}
+
 function pillState(s, d, b) {
   if (blockInfo(d, b).closed) return { cls: 'closed', text: 'cerrado' };
   const own = mine(s.id, d, b);
@@ -760,10 +887,14 @@ function agButton(s, d, b) {
 }
 
 function reservarView(s) {
-  const ym = reservingMonth();
+  const ym = U.cMonth || reservingMonth();
   const weeks = weeksOfMonth(ym);
   const tiW = turnInfo(ym).week;
-  if (U.cWeek === null) U.cWeek = Math.max(0, tiW ? weeks.findIndex((w) => w.start === tiW.start) : weeks.findIndex((w) => w.full));
+  const agenda = monthDoc(ym).status === 'cerrado';
+  if (U.cWeek === null) {
+    const tw = weeks.findIndex((w) => w.days.includes(todayISO()));
+    U.cWeek = Math.max(0, tiW ? weeks.findIndex((w) => w.start === tiW.start) : tw > -1 ? tw : weeks.findIndex((w) => w.full));
+  }
   const i = clamp(U.cWeek, 0, weeks.length - 1);
   const w = weeks[i];
   const n = weekCount(s.id, w);
@@ -784,8 +915,13 @@ function reservarView(s) {
     `<i class="${x < n ? 'on' : ''} ${w.full && min > 0 && x === min - 1 ? 'minmark' : ''}" style="--c:${esc(s.color)}"></i>`).join('');
   const status = !w.full ? 'semana incompleta: no exige mínimo'
     : n >= min ? `mínimo cubierto ✓ · podés llegar a ${max}` : `mínimo ${min} · te ${min - n === 1 ? 'falta 1' : `faltan ${min - n}`}`;
-  return `<h2 class="collab-month">${icon('calendar')} Reservas de ${monthLabel(ym)}</h2>
-    ${turnBanner(s, ym)}
+  const cur = currentYM();
+  const mnav = `<div class="month-nav month-nav-sm">
+    <button class="iconbtn" data-act="cmonth" data-d="-1" ${ym <= cur ? 'disabled' : ''} aria-label="Mes anterior">${icon('arrow-left')}</button>
+    <span class="month-label">${esc(monthLabel(ym))}</span>
+    <button class="iconbtn" data-act="cmonth" data-d="1" ${ym >= addMonths(cur, 1) ? 'disabled' : ''} aria-label="Mes siguiente">${icon('arrow-right')}</button></div>`;
+  return `<h2 class="collab-month">${icon('calendar')} Agenda</h2>${mnav}
+    ${agenda ? agendaBanner(s, ym) : turnBanner(s, ym)}
     ${strip}
     <div class="wk-nav">
       <button class="iconbtn" data-act="cweek" data-d="-1" ${i === 0 ? 'disabled' : ''} aria-label="Semana anterior">${icon('arrow-left')}</button>
@@ -838,7 +974,7 @@ function misView(s) {
       <small>${BLOCKS[next.b].range} h · ${BLOCKS[next.b].hours} h${next.role === 'shadow' ? ' · de shadow' : ''}</small></section>` : ''}
     <section class="card card-tight"><h2 class="card-title">${icon('calendar')} Próximos</h2>
       ${future.slice(0, 14).map(cbRow).join('') || '<p class="muted">No tenés bloques próximos.</p>'}
-      <p class="hint">En un mes ya cerrado podés cambiar o liberar un bloque hasta 24 h antes.</p></section>
+      <p class="hint">Podés cambiar o liberar un bloque hasta 24 h antes. Lo que liberes queda libre para que otra lo tome; la administración lo ve.</p></section>
     <section class="card card-tight"><h2 class="card-title">${icon('list')} Ya trabajados</h2>
       ${past.map(cbRow).join('') || '<p class="muted">Todavía nada.</p>'}</section>
     <div class="ph-stats">
@@ -922,6 +1058,18 @@ function collabBlockModal(d, b) {
     <div class="modal-actions"><button class="btn btn-primary" data-act="modal-close">Listo</button></div>`);
 }
 
+function ownBlockModal(d, b) {
+  const bk = mine(Store.mySid, d, b);
+  if (!bk) return;
+  U.modal = null;
+  openModal(`<h3>${esc(cap(fmtDateLong(d)))}</h3>
+    <p class="muted modal-sub">${BLOCKS[b].label} · ${BLOCKS[b].range} h${bk.role === 'shadow' ? ' · de shadow' : ''} · es tuyo</p>
+    <p>¿Necesitás un cambio? Podés pasarlo a otro bloque libre de esa semana o liberarlo para que lo tome otra compañera.</p>
+    <div class="modal-actions"><button class="btn btn-ghost" data-act="modal-close">Cerrar</button>
+      <button class="btn" data-act="liberar" data-d="${d}" data-b="${b}">Liberar</button>
+      <button class="btn btn-primary" data-act="cambiar" data-d="${d}" data-b="${b}">Cambiar</button></div>`);
+}
+
 function changeModal(d, b) {
   const s = person(Store.mySid);
   const bk = mine(s.id, d, b);
@@ -995,6 +1143,11 @@ async function reserve(d, b) {
   const ym = ymOf(d);
   const own = mine(s.id, d, b);
   const ti = turnInfo(ym);
+  const agenda = monthDoc(ym).status === 'cerrado';
+  if (own && agenda) {
+    if (hoursUntil(d, b) < 24) return toast('Faltan menos de 24 h: para un cambio, avisale a la administración.', 'err');
+    return ownBlockModal(d, b);
+  }
   if (own) {
     if (!ti.open) return toast('Las reservas están cerradas. Para cambios, avisale a la administración.', 'err');
     if (own.role === 'titular' && ti.ronda === 1) {
@@ -1016,6 +1169,10 @@ async function reserve(d, b) {
   if (!c.ok) return toast(c.why, 'err');
   const before = ti.ronda === 1 ? `${ti.week.start}_${ti.idx}` : 'r2';
   await Store.addBooking({ id: bookingId(d, b, c.role), date: d, b, role: c.role, sid: s.id, month: ym });
+  if (agenda) {
+    Store.logCambio({ tipo: 'tomo', date: d, b, sid: s.id });
+    return toast(`Listo: tomaste el ${blkTxt(d, b)}${c.role === 'shadow' ? ' (de shadow)' : ''}.`, 'ok');
+  }
   const after = turnInfo(ym);
   const now = after.ronda === 1 ? `${after.week.start}_${after.idx}` : 'r2';
   if (c.role === 'titular' && ti.ronda === 1 && now !== before) {
@@ -1034,6 +1191,7 @@ const handlers = {
   lmonth: (el) => { U.liqMonth = addMonths(U.liqMonth, Number(el.dataset.d)); render(); },
   cweek: (el) => { U.cWeek = (U.cWeek || 0) + Number(el.dataset.d); render(); window.scrollTo(0, 0); },
   'cweek-go': (el) => { U.cWeek = Number(el.dataset.i); render(); window.scrollTo(0, 0); },
+  cmonth: (el) => { U.cMonth = addMonths(U.cMonth || reservingMonth(), Number(el.dataset.d)); U.cWeek = null; render(); },
   'go-hoy': () => { U.adminTab = 'hoy'; U.anim = true; render(); },
   reload: () => location.reload(),
   logout: () => Store.signOut(),
@@ -1065,20 +1223,32 @@ const handlers = {
   reserve: (el) => reserve(el.dataset.d, el.dataset.b).catch(fail),
   cblock: (el) => collabBlockModal(el.dataset.d, el.dataset.b),
   cambiar: (el) => changeModal(el.dataset.d, el.dataset.b),
-  async liberar(el) {
+  liberar(el) {
+    const { d, b } = el.dataset;
+    if (hoursUntil(d, b) < 24) return toast('Faltan menos de 24 h: ya no se puede liberar.', 'err');
+    if (!mine(Store.mySid, d, b)) return;
+    U.modal = null;
+    openModal(`<h3>¿Liberar el ${esc(blkTxt(d, b))}?</h3>
+      <p class="muted">Queda libre para que lo tome otra compañera, y la administración lo ve. Avisalo también por WhatsApp.</p>
+      <div class="modal-actions"><button class="btn btn-ghost" data-act="modal-close">Cancelar</button>
+        <button class="btn btn-primary" data-act="liberar-ok" data-d="${d}" data-b="${b}">Sí, liberar</button></div>`);
+  },
+  async 'liberar-ok'(el) {
     const { d, b } = el.dataset;
     if (hoursUntil(d, b) < 24) return toast('Faltan menos de 24 h: ya no se puede liberar.', 'err');
     const bk = mine(Store.mySid, d, b);
-    if (!bk) return;
+    if (!bk) return closeModal();
     await Store.removeBooking(bk.id);
+    Store.logCambio({ tipo: 'libero', date: d, b, sid: bk.sid });
     closeModal();
-    toast('Liberado. La administración lo va a ver en Planificación.', 'ok');
+    toast('Liberado. Queda libre para otra compañera y la administración lo ve.', 'ok');
   },
   async move(el) {
     const bk = mine(Store.mySid, el.dataset.d, el.dataset.b);
     if (!bk) return closeModal();
     const nd = el.dataset.nd, nb = el.dataset.nb;
     await Store.moveBooking(bk.id, { id: bookingId(nd, nb, bk.role), date: nd, b: nb, role: bk.role, sid: bk.sid, month: ymOf(nd) });
+    Store.logCambio({ tipo: 'cambio', date: el.dataset.d, b: el.dataset.b, nd, nb, sid: bk.sid });
     closeModal();
     toast(`Listo: ahora venís el ${fmtDateLong(nd)}, ${BLOCKS[nb].label.toLowerCase()}.`, 'ok');
   },
@@ -1169,6 +1339,31 @@ const handlers = {
   async 'ex-no'(el) { await Store.updateExtra(el.dataset.id, { estado: 'rej' }); toast('Horas extra rechazadas', 'info'); refreshModal(); },
 
   /* administración: mes */
+  'esq-apply'(el) {
+    const ym = el.dataset.ym;
+    const plan = planEsquema(ym);
+    const first = monthDoc(ym).status !== 'cerrado';
+    const n = plan.add.length, c = plan.close.length;
+    U.modal = null;
+    openModal(`<h3>${first ? `Armar la agenda de ${monthName(ym)}` : 'Completar con el esquema'}</h3>
+      <p>Se van a agendar <b>${plural(n, 'bloque', 'bloques')}</b>${c ? ` y cerrar ${plural(c, 'bloque', 'bloques')}` : ''}, desde hoy hasta fin de mes, según el esquema semanal.</p>
+      <p class="muted">Lo que ya está reservado no se toca${plan.same ? ` (${plural(plan.same, 'bloque ya coincide', 'bloques ya coinciden')} con el esquema)` : ''}.
+        ${plan.closed ? `Se respetan ${plural(plan.closed, 'bloque cerrado', 'bloques cerrados')} (feriados).` : ''}</p>
+      ${plan.conflicts.length ? `<div class="banner banner-info"><div><b>Quedan como están (${plan.conflicts.length}):</b>
+        <ul class="conf-list">${plan.conflicts.slice(0, 12).map((x) => `<li>${esc(dayLabel(x.d))} · ${BLOCKS[x.b].label}: ${esc(x.why)}</li>`).join('')}</ul></div></div>` : ''}
+      ${first ? '<p class="hint">Las chicas ven sus bloques al instante y pueden liberar, cambiar o tomar bloques libres.</p>' : ''}
+      <div class="modal-actions"><button class="btn btn-ghost" data-act="modal-close">Cancelar</button>
+        <button class="btn btn-primary" data-act="esq-apply-ok" data-ym="${ym}" ${!n && !c && !first ? 'disabled' : ''}>${first ? 'Armar agenda' : 'Completar'}</button></div>`);
+  },
+  async 'esq-apply-ok'(el) {
+    const ym = el.dataset.ym;
+    const plan = planEsquema(ym);
+    const first = monthDoc(ym).status !== 'cerrado';
+    el.disabled = true;
+    await Store.applyEsquema(ym, plan, first ? { status: 'cerrado', ...Store.snapshotFor(D.staff) } : {});
+    closeModal();
+    toast(`Listo: ${plural(plan.add.length, 'bloque agendado', 'bloques agendados')}${first ? `. La agenda de ${monthName(ym)} está armada.` : '.'}`, 'ok');
+  },
   async 'open-res'() {
     const snap = Store.snapshotFor(D.staff);
     if (!snap.order.length) return toast('Primero agregá en Equipo a alguien que pueda ir de titular.', 'err');
@@ -1308,14 +1503,14 @@ const submits = {
     if (!name) return toast('Poné un nombre', 'err');
     if (sid) {
       const s = person(sid);
-      await Store.saveStaff({ ...s, name, email, color: pickedColor }, s.email);
+      await Store.saveStaff({ ...s, name, email, color: pickedColor, avisos: !!fd.get('avisos') }, s.email);
       toast('Equipo actualizado');
     } else {
       const min = clamp(Number(fd.get('min')) || 0, 0, 14);
       const max = clamp(Number(fd.get('max')) || 1, Math.max(1, min), 14);
       const m = {
         id: uid(), name, email, color: pickedColor, active: true, rank: ranked().length + 1, min, max,
-        canTit: !!fd.get('canTit'), canSh: !!fd.get('canSh'), createdAt: new Date().toISOString(),
+        canTit: !!fd.get('canTit'), canSh: !!fd.get('canSh'), avisos: !!fd.get('avisos'), createdAt: new Date().toISOString(),
       };
       await Store.saveStaff(m, '');
       await Store.saveRates(m.id, [{ from: String(fd.get('rateFrom') || todayISO()), value: Math.max(0, Number(fd.get('rate')) || 0) }]);
@@ -1352,6 +1547,19 @@ document.addEventListener('change', (ev) => {
     const [r, sid] = el.value.split('|');
     U.anim = true; U.cWeek = null;
     Store.demoAs(r, sid);
+  }
+  if (el.dataset.chg === 'esq') {
+    const k = el.dataset.k;
+    const v = el.value;
+    const prev = esqSlot(Number(k.slice(0, -1)), k.slice(-1));
+    const other = `${k.slice(0, -1)}${otherBlock(k.slice(-1))}`;
+    if (v && v !== 'x' && esquema()[other] === v) {
+      el.value = prev;
+      return toast('Nadie puede tener los dos bloques del mismo día', 'err');
+    }
+    const next = { ...esquema(), [k]: v };
+    Store.saveEsquema(next).then(() => toast('Esquema guardado', 'ok')).catch((e) => { el.value = prev; fail(e); });
+    return;
   }
   if (el.dataset.chg === 'perm') {
     const s = person(el.dataset.sid);

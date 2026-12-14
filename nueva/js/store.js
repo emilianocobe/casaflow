@@ -18,6 +18,8 @@
      hogares/{hid}/pases/{YYYY-MM_semana_sid}   la persona pasó su turno de esa semana sin completar el mínimo
      invitaciones/{email}                a qué hogar y ficha pertenece cada mail (role 'admin' = administradora)
      hogares/{hid}/perfiles/{sid}        teléfono, dirección, CBU, alias…: solo la persona y la administración
+     hogares/{hid}/cambios/{id}          registro de lo que el equipo liberó, tomó o cambió en la agenda
+     (en hogares/{hid}: "esquema" = semana fija {'1M': sid, '6T': 'x'…} y "avisos" = último envío de mails)
    ========================================================= */
 
 'use strict';
@@ -88,6 +90,8 @@ const Store = (() => {
     if (pJoM[2]) data.extras.push({ id: 'x1', date: pJoM[2].date, b: 'M', sid: 'jo', h: 1, motivo: 'Se quedó a recibir al técnico', by: 'admin', estado: 'ok' });
     if (pLiT[2]) data.extras.push({ id: 'x2', date: pLiT[2].date, b: 'T', sid: 'li', h: 1.5, motivo: 'Me quedé a terminar el planchado', by: 'collab', estado: 'pend' });
     data.months[live] = { status: 'cerrado' };
+    data.house.esquema = { '1M': 'jo', '1T': 'li', '2M': 'mi', '3M': 'jo', '4M': 'mi', '4T': 'li', '5M': 'jo', '6T': 'mi',
+      '2T': '', '3T': '', '5T': '', '6M': 'x', '0M': 'x', '0T': 'x' };
     data.perfiles = {
       jo: { telefono: '11 5555-0101', direccion: 'Av. Siempreviva 742, CABA', banco: 'Banco Nación', titular: 'Josefina Pérez',
         cbu: '0110599520000001234567', alias: 'josefina.casa.nacion', emergencia: 'Marta (hermana) 11 5555-0202' },
@@ -124,6 +128,13 @@ const Store = (() => {
 
   const demoWriters = {
     async saveHouse(p) { Object.assign(D.house, p); },
+    async saveEsquema(e) { D.house.esquema = { ...e }; },
+    async applyEsquema(ym, plan, monthPatch) {
+      plan.add.forEach((x) => { if (!D.bookings.some((y) => y.id === bookingId(x.d, x.b, 'titular'))) D.bookings.push({ id: bookingId(x.d, x.b, 'titular'), date: x.d, b: x.b, role: 'titular', sid: x.sid, month: ym, att: null }); });
+      plan.close.forEach((x) => { D.blocks[blockKey(x.d, x.b)] = { ...(D.blocks[blockKey(x.d, x.b)] || {}), closed: true, shadow: false }; });
+      D.months[ym] = { ...(D.months[ym] || {}), ...monthPatch };
+    },
+    async logCambio(c) { D.cambios = [{ id: uid(), ...c, at: new Date().toISOString() }, ...(D.cambios || [])].slice(0, 40); },
     async savePerfil(sid, p) { D.perfiles = { ...(D.perfiles || {}), [sid]: { ...p } }; },
     async addAdmin(email, name) { D.house.admins = { ...(D.house.admins || {}), [email]: { name } }; },
     async removeAdmin(email) { if (D.house.admins) delete D.house.admins[email]; },
@@ -224,7 +235,7 @@ const Store = (() => {
     unsubs.push(fs.collection('hogares').doc(hid).onSnapshot((doc) => {
       const d = doc.data() || {};
       D.house = { name: d.name || 'Mi casa', ownerName: d.ownerName || 'Administración', ownerUid: d.ownerUid || '',
-        ownerEmail: d.ownerEmail || '', admins: d.admins || {} };
+        ownerEmail: d.ownerEmail || '', admins: d.admins || {}, esquema: d.esquema || {}, avisos: d.avisos || null };
       ready('house');
     }, onErr));
 
@@ -262,6 +273,16 @@ const Store = (() => {
     }, 'extras');
     listen(mineQ(col('pagos')), (snap) => { D.pagos = {}; snap.docs.forEach((d) => { D.pagos[d.id] = d.data(); }); }, 'pagos');
     listen(col('pases'), (snap) => { D.pases = {}; snap.docs.forEach((d) => { D.pases[d.id] = d.data(); }); }, 'pases');
+    // registro de cambios del equipo: solo la administración; si las reglas todavía no lo permiten, se sigue sin él
+    if (role === 'admin') {
+      unsubs.push(col('cambios').orderBy('at', 'desc').limit(40).onSnapshot((snap) => {
+        D.cambios = snap.docs.map((d) => {
+          const x = d.data();
+          return { id: d.id, ...x, sid: x.staffId, at: x.at && x.at.toDate ? x.at.toDate().toISOString() : '' };
+        });
+        changed();
+      }, (e) => console.warn('[CasaFlow] cambios', e.code || e)));
+    }
     // perfiles: si las reglas todavía no los permiten, la app sigue andando sin ellos
     const perfilErr = (e) => { console.warn('[CasaFlow] perfiles', e.code || e); perfilesOff = true; D.perfiles = {}; ready('perfiles'); };
     perfilesOff = false;
@@ -284,11 +305,29 @@ const Store = (() => {
 
   const cloudApi = {
     saveHouse: (p) => fs.collection('hogares').doc(hid).set(p, { merge: true }),
+    // update (no set con merge): así el esquema se reemplaza entero y no quedan casilleros viejos
+    saveEsquema: (e) => fs.collection('hogares').doc(hid).update({ esquema: e }),
+    async applyEsquema(ym, plan, monthPatch) {
+      const ops = [];
+      plan.add.forEach((x) => ops.push((b) => b.set(col('reservas').doc(bookingId(x.d, x.b, 'titular')),
+        toDoc({ date: x.d, b: x.b, role: 'titular', sid: x.sid }))));
+      plan.close.forEach((x) => ops.push((b) => b.set(col('bloques').doc(blockKey(x.d, x.b)), { closed: true, shadow: false }, { merge: true })));
+      ops.push((b) => b.set(col('meses').doc(ym), monthPatch, { merge: true }));
+      for (let i = 0; i < ops.length; i += 400) {
+        const batch = fs.batch();
+        ops.slice(i, i + 400).forEach((f) => f(batch));
+        await batch.commit();
+      }
+    },
+    logCambio: (c) => col('cambios').add({
+      tipo: c.tipo, date: c.date, b: c.b, ...(c.nd ? { nd: c.nd, nb: c.nb } : {}), staffId: c.sid,
+      at: firebase.firestore.FieldValue.serverTimestamp(),
+    }).catch((e) => console.warn('[CasaFlow] registro de cambios', e.code || e)),
     async saveStaff(m, prevEmail) {
       const batch = fs.batch();
       batch.set(col('equipo').doc(m.id), {
         name: m.name, color: m.color, email: m.email || '', active: m.active !== false,
-        rank: m.rank || 99, min: m.min || 0, max: m.max || 0, canTit: !!m.canTit, canSh: !!m.canSh,
+        rank: m.rank || 99, min: m.min || 0, max: m.max || 0, canTit: !!m.canTit, canSh: !!m.canSh, avisos: m.avisos !== false,
         createdAt: m.createdAt || new Date().toISOString(),
       });
       const mineInvite = async (email) => {
